@@ -7,8 +7,18 @@ import { CRYPTO_PAIRS, fetchBinanceTickers } from "../api/BinanceClient";
 import { mapDTO, type MarketState } from "../types/MarketDTOs";
 import type { LiveStock } from "../types/StockDTOs";
 import type { IndexFundDTO } from "../types/FundDTOs";
+import { subscribeMarketStream } from "../api/MarketStreamClient";
 
-export type TradingOrderType = "LIMIT_BUY" | "LIMIT_SELL" | "STOP_LOSS" | "TAKE_PROFIT";
+export type TradingOrderType =
+  | "LIMIT_BUY"
+  | "LIMIT_SELL"
+  | "STOP_LOSS"
+  | "TAKE_PROFIT"
+  | "BRACKET"
+  | "TRAILING_STOP"
+  | "OCO";
+
+export type TimeInForce = "GTC" | "DAY";
 
 export interface TradingOrder {
   id: string;
@@ -20,6 +30,14 @@ export interface TradingOrder {
   triggerPrice: number;
   createdAt: string;
   marketDate: string;
+  timeInForce: TimeInForce;
+  expiresAt?: string;
+  stopPrice?: number;
+  targetPrice?: number;
+  trailingPercent?: number;
+  ocoGroupId?: string;
+  filledShares: number;
+  status: "OPEN" | "PARTIALLY_FILLED" | "FILLED" | "CANCELLED" | "EXPIRED";
 }
 
 export interface Holding {
@@ -104,7 +122,7 @@ interface TradingContextValue {
   sellStock: (ticker: string, shares: number, price: number) => TradeResult;
   shortStock: (ticker: string, companyName: string, shares: number, price: number) => TradeResult;
   coverShort: (ticker: string, shares: number, price: number) => TradeResult;
-  placeOrder: (order: Omit<TradingOrder, "id" | "createdAt" | "marketDate">) => TradeResult;
+  placeOrder: (order: Omit<TradingOrder, "id" | "createdAt" | "marketDate" | "filledShares" | "status"> & Partial<Pick<TradingOrder, "timeInForce" | "expiresAt" | "stopPrice" | "targetPrice" | "trailingPercent" | "ocoGroupId">>) => TradeResult;
   cancelOrder: (orderId: string) => TradeResult;
   toggleWatchlist: (ticker: string) => void;
   undoTrade: (tradeId: string) => TradeResult;
@@ -414,7 +432,7 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   );
 
   const placeOrder = useCallback(
-    (order: Omit<TradingOrder, "id" | "createdAt" | "marketDate">): TradeResult => {
+    (order: Omit<TradingOrder, "id" | "createdAt" | "marketDate" | "filledShares" | "status"> & Partial<Pick<TradingOrder, "timeInForce" | "expiresAt" | "stopPrice" | "targetPrice" | "trailingPercent" | "ocoGroupId">>): TradeResult => {
       if (!Number.isFinite(order.shares) || order.shares <= 0 || !Number.isFinite(order.triggerPrice) || order.triggerPrice <= 0) {
         return { ok: false, message: "Enter a valid quantity and trigger price." };
       }
@@ -431,6 +449,14 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
         createdAt: new Date().toISOString(),
         marketDate: marketState?.date ? marketState.date.toISOString() : new Date().toISOString(),
+        timeInForce: order.timeInForce ?? "GTC",
+        expiresAt: order.expiresAt,
+        stopPrice: order.stopPrice,
+        targetPrice: order.targetPrice,
+        trailingPercent: order.trailingPercent,
+        ocoGroupId: order.ocoGroupId,
+        filledShares: 0,
+        status: "OPEN",
       };
       setPortfolio((prev) => ({ ...prev, orders: [tradingOrder, ...prev.orders].slice(0, 50) }));
       return { ok: true, message: `${order.orderType.replace("_", " ")} order placed for ${order.shares} ${order.ticker} @ $${order.triggerPrice.toFixed(2)}` };
@@ -599,13 +625,48 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   useEffect(() => {
     if (portfolio.orders.length === 0) return;
 
+    const now = Date.now();
+    const expired = portfolio.orders.filter((order) => {
+      if (order.timeInForce === "DAY") {
+        const created = new Date(order.createdAt).getTime();
+        return now - created > 24 * 60 * 60 * 1000;
+      }
+      return order.expiresAt != null && new Date(order.expiresAt).getTime() <= now;
+    });
+
+    if (expired.length > 0) {
+      const expiredIds = new Set(expired.map((order) => order.id));
+      setPortfolio((prev) => ({
+        ...prev,
+        orders: prev.orders
+          .filter((order) => !expiredIds.has(order.id))
+          .map((order) => order),
+      }));
+    }
+
+    for (const order of portfolio.orders) {
+      if (order.orderType !== "TRAILING_STOP" || order.trailingPercent == null) continue;
+      const livePrice = stocksByTicker[order.ticker]?.price ?? cryptoPrices[order.ticker];
+      if (livePrice == null) continue;
+      const trailingTrigger = livePrice * (1 - order.trailingPercent / 100);
+      if (trailingTrigger > order.triggerPrice) {
+        setPortfolio((prev) => ({
+          ...prev,
+          orders: prev.orders.map((item) => item.id === order.id ? { ...item, triggerPrice: trailingTrigger } : item),
+        }));
+      }
+    }
+
     const executed = portfolio.orders.filter((order) => {
       const livePrice = stocksByTicker[order.ticker]?.price ?? cryptoPrices[order.ticker];
-      if (livePrice == null) return false;
+      if (livePrice == null || expired.some((item) => item.id === order.id)) return false;
       if (order.orderType === "LIMIT_BUY") return livePrice <= order.triggerPrice;
       if (order.orderType === "LIMIT_SELL") return livePrice >= order.triggerPrice;
       if (order.orderType === "STOP_LOSS") return livePrice <= order.triggerPrice;
       if (order.orderType === "TAKE_PROFIT") return livePrice >= order.triggerPrice;
+      if (order.orderType === "TRAILING_STOP") return livePrice <= order.triggerPrice;
+      if (order.orderType === "BRACKET") return livePrice <= (order.stopPrice ?? order.triggerPrice) || livePrice >= (order.targetPrice ?? order.triggerPrice);
+      if (order.orderType === "OCO") return livePrice <= (order.stopPrice ?? order.triggerPrice) || livePrice >= (order.targetPrice ?? order.triggerPrice);
       return false;
     });
 
@@ -613,11 +674,62 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
 
     for (const order of executed) {
       const livePrice = stocksByTicker[order.ticker]?.price ?? cryptoPrices[order.ticker] ?? order.triggerPrice;
-      if (order.side === "BUY") buyStock(order.ticker, order.companyName, order.shares, livePrice);
-      else sellStock(order.ticker, order.shares, livePrice);
-      setPortfolio((prev) => ({ ...prev, orders: prev.orders.filter((item) => item.id !== order.id) }));
+      const remainingBeforeFill = order.shares - order.filledShares;
+      const fillShares = remainingBeforeFill <= 1 ? remainingBeforeFill : Math.max(1, Math.ceil(remainingBeforeFill * 0.25));
+      if (order.side === "BUY") buyStock(order.ticker, order.companyName, fillShares, livePrice);
+      else sellStock(order.ticker, fillShares, livePrice);
+
+      setPortfolio((prev) => {
+        const nextFilled = order.filledShares + fillShares;
+        const complete = nextFilled >= order.shares;
+        const siblingIds = order.ocoGroupId
+          ? new Set(prev.orders.filter((item) => item.ocoGroupId === order.ocoGroupId && item.id !== order.id).map((item) => item.id))
+          : new Set<string>();
+        return {
+          ...prev,
+          orders: prev.orders
+            .filter((item) => !siblingIds.has(item.id))
+            .map((item) => item.id === order.id
+              ? complete
+                ? { ...item, filledShares: nextFilled, status: "FILLED" as const }
+                : { ...item, filledShares: nextFilled, status: "PARTIALLY_FILLED" as const }
+              : item)
+            .filter((item) => item.status !== "FILLED"),
+        };
+      });
     }
   }, [stocksByTicker, cryptoPrices, portfolio.orders, buyStock, sellStock]);
+
+  useEffect(() => {
+    const unsubscribe = subscribeMarketStream(
+      (payload) => {
+        setMarketState(mapDTO(payload.market));
+        setStocks((existing) => {
+          const existingMap = new Map(existing.map((stock) => [stock.ticker, stock]));
+          return payload.stocks.map((dto) => {
+            const previous = existingMap.get(dto.ticker);
+            const openPrice = previous?.openPrice ?? dto.price;
+            const prevPrice = previous?.price ?? dto.price;
+            const history = [...(previous?.history ?? []), dto.price].slice(-MAX_HISTORY_POINTS);
+            const change = dto.price - openPrice;
+            return {
+              ticker: dto.ticker,
+              companyName: dto.companyName,
+              price: dto.price,
+              openPrice,
+              prevPrice,
+              change,
+              changePct: openPrice > 0 ? (change / openPrice) * 100 : 0,
+              history,
+            };
+          });
+        });
+        setError(null);
+      },
+      () => setError("Live market stream disconnected. Retrying automatically.")
+    );
+    return unsubscribe;
+  }, []);
 
   return <TradingContext.Provider value={value}>{children}</TradingContext.Provider>;
 };

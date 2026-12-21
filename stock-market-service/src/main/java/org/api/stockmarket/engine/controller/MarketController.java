@@ -4,8 +4,10 @@ import lombok.AllArgsConstructor;
 import org.api.stockmarket.engine.dto.MarketStateDTO;
 import org.api.stockmarket.engine.scheduling.MarketSchedulingService;
 import org.api.stockmarket.engine.service.MarketStateService;
+import org.api.stockmarket.engine.service.MarketStreamService;
 import org.springframework.http.ResponseEntity;
 import org.springframework.web.bind.annotation.*;
+import org.springframework.web.servlet.mvc.method.annotation.SseEmitter;
 
 @RestController
 @RequestMapping(value = "/api/v1/market")
@@ -14,6 +16,7 @@ import org.springframework.web.bind.annotation.*;
 public class MarketController {
     private final MarketStateService marketStateService;
     private final MarketSchedulingService marketSchedulingService;
+    private final MarketStreamService marketStreamService;
 
     @GetMapping()
     public ResponseEntity<MarketStateDTO> getMarketEntity() {
@@ -36,5 +39,10 @@ public class MarketController {
     public ResponseEntity<MarketStateDTO> resumeScheduler(){
         marketSchedulingService.resume();
         return ResponseEntity.ok(new MarketStateDTO(marketStateService.findMarketState()));
+    }
+
+    @GetMapping(value = "/stream", produces = "text/event-stream")
+    public SseEmitter streamMarket() {
+        return marketStreamService.subscribe();
     }
 }

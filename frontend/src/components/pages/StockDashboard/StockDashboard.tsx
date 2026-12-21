@@ -71,11 +71,16 @@ const StockDashboard: React.FC = () => {
   const [side, setSide] = useState<"BUY" | "SELL">("BUY");
   const [qtyText, setQtyText] = useState("10");
   const [feedback, setFeedback] = useState<{ severity: "success" | "error"; text: string } | null>(null);
-  const [orderMode, setOrderMode] = useState<"MARKET" | "LIMIT" | "STOP" | "PROFIT">("MARKET");
+  const [orderMode, setOrderMode] = useState<"MARKET" | "LIMIT" | "STOP" | "PROFIT" | "BRACKET" | "TRAILING" | "OCO">("MARKET");
   const [triggerPriceText, setTriggerPriceText] = useState("");
 
   const [compareTicker, setCompareTicker] = useState("");
   const [comparisonCandles, setComparisonCandles] = useState<Candle[]>([]);
+
+  const [stopLossPrice, setStopLossPrice] = useState<number>();
+  const [takeProfitPrice, setTakeProfitPrice] = useState<number>();
+
+  const [timeInForce, setTimeInForce] = useState<"GTC" | "DAY">("GTC");
 
   const alpacaEnabled = isAlpacaConfigured();
   const liveStock = stocksByTicker[ticker];
@@ -162,8 +167,30 @@ const StockDashboard: React.FC = () => {
     const name = details?.companyName ?? liveStock?.companyName ?? ticker;
     if (orderMode !== "MARKET") {
       const triggerPrice = Number(triggerPriceText);
-      const orderType = orderMode === "LIMIT" ? (side === "BUY" ? "LIMIT_BUY" : "LIMIT_SELL") : orderMode === "STOP" ? "STOP_LOSS" : "TAKE_PROFIT";
-      const result = placeOrder({ ticker, companyName: name, side, orderType, shares: qty, triggerPrice });
+      const orderType = orderMode === "LIMIT"
+        ? (side === "BUY" ? "LIMIT_BUY" : "LIMIT_SELL")
+        : orderMode === "STOP"
+          ? "STOP_LOSS"
+          : orderMode === "PROFIT"
+            ? "TAKE_PROFIT"
+            : orderMode === "TRAILING"
+              ? "TRAILING_STOP"
+              : orderMode === "BRACKET"
+                ? "BRACKET"
+                : "OCO";
+      const result = placeOrder({
+        ticker,
+        companyName: name,
+        side,
+        orderType,
+        shares: qty,
+        triggerPrice,
+        stopPrice: stopLossPrice,
+        targetPrice: takeProfitPrice,
+        trailingPercent: orderMode === "TRAILING" ? 5 : undefined,
+        ocoGroupId: orderMode === "OCO" ? `${ticker}-${Date.now()}` : undefined,
+        timeInForce: "GTC",
+      });
       setFeedback({ severity: result.ok ? "success" : "error", text: result.message });
       return;
     }
@@ -172,7 +199,17 @@ const StockDashboard: React.FC = () => {
       ? buyStock(ticker, name, qty, currentPrice)
       : sellStock(ticker, qty, currentPrice);
     setFeedback({ severity: result.ok ? "success" : "error", text: result.message });
+
+    if (orderMode === "MARKET" && side === "BUY") {
+      if (stopLossPrice != null) placeOrder({ ticker, companyName: name, side: "SELL", orderType: "STOP_LOSS", shares: qty, triggerPrice: stopLossPrice, stopPrice: stopLossPrice, timeInForce: "GTC" });
+      if (takeProfitPrice != null) placeOrder({ ticker, companyName: name, side: "SELL", orderType: "TAKE_PROFIT", shares: qty, triggerPrice: takeProfitPrice, targetPrice: takeProfitPrice, timeInForce: "GTC" });
+    }
   };
+
+  useEffect(() => {
+    if (currentPrice > 0 && stopLossPrice == null) setStopLossPrice(Number((currentPrice * 0.95).toFixed(2)));
+    if (currentPrice > 0 && takeProfitPrice == null) setTakeProfitPrice(Number((currentPrice * 1.05).toFixed(2)));
+  }, [ticker, currentPrice, stopLossPrice, takeProfitPrice]);
 
   if (loading && !liveStock && !details && alpacaBars.length === 0) {
     return (
@@ -191,30 +228,41 @@ const StockDashboard: React.FC = () => {
           <Button startIcon={<ArrowBackIcon />} onClick={() => navigate("/")} sx={{ color: "text.secondary" }}>
             Back to US Stocks
           </Button>
-          <Chip
-            size="small"
-            icon={
-              <FiberManualRecordIcon
-                sx={{
-                  fontSize: "10px !important",
-                  color: usingRealData ? "#00c896 !important" : "#f5b041 !important",
-                }}
-              />
-            }
-            label={
-              usingRealData
-                ? alpacaStatus === "live"
-                  ? "LIVE • ALPACA WS"
-                  : "ALPACA IEX BARS"
-                : "SIMULATED CANDLES (Add Alpaca keys for live)"
-            }
-            sx={{
-              fontWeight: 700,
-              fontSize: 11,
-              backgroundColor: usingRealData ? "rgba(0,200,150,0.12)" : "rgba(245,176,65,0.12)",
-              color: usingRealData ? "#00c896" : "#f5b041",
-            }}
-          />
+          <Stack direction="row" spacing={1} alignItems="center">
+            <Button
+              size="small"
+              variant="outlined"
+              startIcon={portfolio.watchlist.includes(ticker) ? <StarIcon /> : <StarBorderIcon />}
+              onClick={() => toggleWatchlist(ticker)}
+              sx={{ borderColor: "#253044", color: portfolio.watchlist.includes(ticker) ? "#f5b041" : "text.secondary" }}
+            >
+              {portfolio.watchlist.includes(ticker) ? "Watchlisted" : "Watchlist"}
+            </Button>
+            <Chip
+              size="small"
+              icon={
+                <FiberManualRecordIcon
+                  sx={{
+                    fontSize: "10px !important",
+                    color: usingRealData ? "#00c896 !important" : "#f5b041 !important",
+                  }}
+                />
+              }
+              label={
+                usingRealData
+                  ? alpacaStatus === "live"
+                    ? "LIVE • ALPACA WS"
+                    : "ALPACA IEX BARS"
+                  : "SIMULATED CANDLES (Add Alpaca keys for live)"
+              }
+              sx={{
+                fontWeight: 700,
+                fontSize: 11,
+                backgroundColor: usingRealData ? "rgba(0,200,150,0.12)" : "rgba(245,176,65,0.12)",
+                color: usingRealData ? "#00c896" : "#f5b041",
+              }}
+            />
+          </Stack>
         </Box>
 
         {alpacaError && <Alert severity="warning">{alpacaError}</Alert>}
@@ -264,6 +312,14 @@ const StockDashboard: React.FC = () => {
               priceDecimals={2}
               comparisonCandles={comparisonCandles}
               comparisonLabel={compareTicker.trim().toUpperCase() || undefined}
+              stopLossPrice={stopLossPrice}
+              takeProfitPrice={takeProfitPrice}
+              onStopLossChange={setStopLossPrice}
+              onTakeProfitChange={setTakeProfitPrice}
+              tradeMarkers={portfolio.trades
+                .filter((trade) => trade.ticker === ticker)
+                .slice(0, 30)
+                .map((trade) => ({ time: Math.floor(new Date(trade.timestamp).getTime() / 1000), side: trade.side, price: trade.price }))}
             />
 
             {details && (
@@ -335,7 +391,7 @@ const StockDashboard: React.FC = () => {
             <Divider sx={{ my: 1.5 }} />
 
             <Stack direction="row" spacing={0.8} flexWrap="wrap" useFlexGap sx={{ mb: 1.5 }}>
-              {(["MARKET", "LIMIT", "STOP", "PROFIT"] as const).map((mode) => (
+              {(["MARKET", "LIMIT", "STOP", "PROFIT", "BRACKET", "TRAILING", "OCO"] as const).map((mode) => (
                 <Chip
                   key={mode}
                   size="small"
@@ -445,6 +501,18 @@ const StockDashboard: React.FC = () => {
                 {feedback.text}
               </Alert>
             )}
+
+            <Stack direction="row" spacing={0.8} sx={{ mb: 1.2 }}>
+              {(["GTC", "DAY"] as const).map((mode) => (
+                <Chip
+                  key={mode}
+                  size="small"
+                  label={mode === "GTC" ? "Good Till Cancelled" : "Day Only"}
+                  onClick={() => setTimeInForce(mode)}
+                  sx={{ cursor: "pointer", fontWeight: 700, fontSize: 10, backgroundColor: timeInForce === mode ? "rgba(245,176,65,0.18)" : "transparent", color: timeInForce === mode ? "#f5b041" : "text.secondary", border: "1px solid #253044" }}
+                />
+              ))}
+            </Stack>
           </Paper>
         </Box>
 

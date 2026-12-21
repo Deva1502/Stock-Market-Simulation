@@ -4,6 +4,7 @@ import {
   CandlestickSeries,
   ColorType,
   createChart,
+  createSeriesMarkers,
   HistogramSeries,
   type IChartApi,
   type ISeriesApi,
@@ -34,6 +35,11 @@ interface CandlestickChartProps {
   priceDecimals?: number;
   comparisonCandles?: Candle[];
   comparisonLabel?: string;
+  stopLossPrice?: number;
+  takeProfitPrice?: number;
+  onStopLossChange?: (price: number) => void;
+  onTakeProfitChange?: (price: number) => void;
+  tradeMarkers?: Array<{ time: number; side: "BUY" | "SELL"; price: number; label?: string }>;
 }
 
 const CandlestickChart: React.FC<CandlestickChartProps> = ({
@@ -46,6 +52,11 @@ const CandlestickChart: React.FC<CandlestickChartProps> = ({
   priceDecimals = 2,
   comparisonCandles = [],
   comparisonLabel,
+  stopLossPrice,
+  takeProfitPrice,
+  onStopLossChange,
+  onTakeProfitChange,
+  tradeMarkers = [],
 }) => {
   const mainContainerRef = useRef<HTMLDivElement | null>(null);
   const rsiContainerRef = useRef<HTMLDivElement | null>(null);
@@ -85,6 +96,7 @@ const CandlestickChart: React.FC<CandlestickChartProps> = ({
   const [hovered, setHovered] = useState<Candle | null>(null);
   const [trendStartText, setTrendStartText] = useState("");
   const [trendEndText, setTrendEndText] = useState("");
+  const [draggingHandle, setDraggingHandle] = useState<"SL" | "TP" | null>(null);
 
   const latestCandle = useMemo(
     () => hovered ?? liveCandle ?? (candles.length ? candles[candles.length - 1] : null),
@@ -349,7 +361,7 @@ const CandlestickChart: React.FC<CandlestickChartProps> = ({
       comparisonRef.current?.applyOptions({ visible: false });
       comparisonRef.current?.setData([]);
     }
-  }, [candles, showSMA, showEMA20, showEMA50, showVolume, showRSI, chartType, showBollinger, showVWAP, showSuperTrend, comparisonCandles]);
+  }, [candles, showSMA, showEMA20, showEMA50, showVolume, showRSI, chartType, showBollinger, showVWAP, showSuperTrend, comparisonCandles, stopLossPrice, takeProfitPrice, tradeMarkers, priceDecimals]);
 
   // Smooth live WebSocket candle update without resetting zoom
   useEffect(() => {
@@ -448,8 +460,35 @@ const CandlestickChart: React.FC<CandlestickChartProps> = ({
 
       <Box
         ref={mainContainerRef}
-        sx={{ width: "100%", borderRadius: 2, overflow: "hidden", border: "1px solid #1e2736" }}
-      />
+        onPointerMove={(event) => {
+          if (!draggingHandle || !mainContainerRef.current) return;
+          const rect = mainContainerRef.current.getBoundingClientRect();
+          const ratio = Math.max(0, Math.min(1, (event.clientY - rect.top) / rect.height));
+          const highs = candles.map((candle) => candle.high);
+          const lows = candles.map((candle) => candle.low);
+          const max = highs.length ? Math.max(...highs.slice(-120)) : 1;
+          const min = lows.length ? Math.min(...lows.slice(-120)) : 0;
+          const price = max - ratio * (max - min);
+          if (draggingHandle === "SL") onStopLossChange?.(Number(price.toFixed(priceDecimals)));
+          if (draggingHandle === "TP") onTakeProfitChange?.(Number(price.toFixed(priceDecimals)));
+        }}
+        onPointerUp={() => setDraggingHandle(null)}
+        onPointerLeave={() => setDraggingHandle(null)}
+        sx={{ position: "relative", width: "100%", borderRadius: 2, overflow: "hidden", border: "1px solid #1e2736", touchAction: "none" }}
+      >
+        {stopLossPrice != null && candles.length > 0 && (() => {
+          const max = Math.max(...candles.slice(-120).map((c) => c.high));
+          const min = Math.min(...candles.slice(-120).map((c) => c.low));
+          const top = max === min ? 50 : ((max - stopLossPrice) / (max - min)) * 100;
+          return <Box onPointerDown={(event) => { event.stopPropagation(); setDraggingHandle("SL"); }} sx={{ position: "absolute", left: 0, right: 0, top: `${Math.max(2, Math.min(98, top))}%`, height: 8, marginTop: -4, zIndex: 5, cursor: "ns-resize", borderTop: "2px dashed #ff5b6e", pointerEvents: "auto", "& > span": { position: "absolute", right: 8, top: -10, px: 0.6, borderRadius: 1, backgroundColor: "#ff5b6e", color: "#111", fontSize: 9, fontWeight: 800 } }}><span>SL ${stopLossPrice.toFixed(priceDecimals)}</span></Box>;
+        })()}
+        {takeProfitPrice != null && candles.length > 0 && (() => {
+          const max = Math.max(...candles.slice(-120).map((c) => c.high));
+          const min = Math.min(...candles.slice(-120).map((c) => c.low));
+          const top = max === min ? 50 : ((max - takeProfitPrice) / (max - min)) * 100;
+          return <Box onPointerDown={(event) => { event.stopPropagation(); setDraggingHandle("TP"); }} sx={{ position: "absolute", left: 0, right: 0, top: `${Math.max(2, Math.min(98, top))}%`, height: 8, marginTop: -4, zIndex: 5, cursor: "ns-resize", borderTop: "2px dashed #00c896", pointerEvents: "auto", "& > span": { position: "absolute", right: 8, top: -10, px: 0.6, borderRadius: 1, backgroundColor: "#00c896", color: "#111", fontSize: 9, fontWeight: 800 } }}><span>TP ${takeProfitPrice.toFixed(priceDecimals)}</span></Box>;
+        })()}
+      </Box>
 
       {(showRSI || showMACD) && (
         <Box>

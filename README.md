@@ -240,6 +240,14 @@ To run locally, first ensure that Docker Desktop & Maven is downloaded to your s
 <br/>
 <!-- ------------------------------------------------------------------------------------------------------------------------------------------->
 
+## Live Market & Advanced Orders
+
+- The backend exposes `/api/v1/market/stream` using Server-Sent Events for live stock and market-state updates.
+- The frontend supports market, limit, stop-loss, take-profit, trailing-stop, bracket, OCO, GTC, and day-only pending orders.
+- Pending orders support trigger matching and partial fills as live/simulated prices change.
+- Executed trades appear as buy/sell markers on the stock chart.
+- Stop-loss and take-profit levels can be edited in the trading panel or dragged directly on the chart.
+
 ## Advanced Trading & Charting
 
 - Limit, stop-loss, and take-profit orders are tracked locally and executed against live/simulated prices.
