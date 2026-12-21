@@ -15,6 +15,8 @@ import {
 } from "@mui/material";
 import ArrowBackIcon from "@mui/icons-material/ArrowBack";
 import FiberManualRecordIcon from "@mui/icons-material/FiberManualRecord";
+import StarIcon from "@mui/icons-material/Star";
+import StarBorderIcon from "@mui/icons-material/StarBorder";
 import { useNavigate, useParams } from "react-router-dom";
 import Page from "../../layout/Page";
 import CandlestickChart from "../../shared/CandlestickChart";
@@ -56,7 +58,7 @@ function synthesizeCandlesFromPrices(prices: number[]): Candle[] {
 const StockDashboard: React.FC = () => {
   const { ticker = "" } = useParams();
   const navigate = useNavigate();
-  const { stocksByTicker, portfolio, buyStock, sellStock } = useTrading();
+  const { stocksByTicker, portfolio, buyStock, sellStock, shortStock, coverShort, placeOrder, cancelOrder, toggleWatchlist } = useTrading();
 
   const [details, setDetails] = useState<StockFullDTO | null>(null);
   const [timeframe, setTimeframe] = useState<Timeframe>("5m");
@@ -69,6 +71,11 @@ const StockDashboard: React.FC = () => {
   const [side, setSide] = useState<"BUY" | "SELL">("BUY");
   const [qtyText, setQtyText] = useState("10");
   const [feedback, setFeedback] = useState<{ severity: "success" | "error"; text: string } | null>(null);
+  const [orderMode, setOrderMode] = useState<"MARKET" | "LIMIT" | "STOP" | "PROFIT">("MARKET");
+  const [triggerPriceText, setTriggerPriceText] = useState("");
+
+  const [compareTicker, setCompareTicker] = useState("");
+  const [comparisonCandles, setComparisonCandles] = useState<Candle[]>([]);
 
   const alpacaEnabled = isAlpacaConfigured();
   const liveStock = stocksByTicker[ticker];
@@ -120,6 +127,20 @@ const StockDashboard: React.FC = () => {
     };
   }, [alpacaEnabled, ticker, timeframe]);
 
+  // Fetch comparison stock bars when an Alpaca-enabled comparison ticker is entered.
+  useEffect(() => {
+    const symbol = compareTicker.trim().toUpperCase();
+    if (!alpacaEnabled || !symbol) {
+      setComparisonCandles([]);
+      return;
+    }
+    let active = true;
+    fetchAlpacaBars(symbol, timeframe, 220)
+      .then((bars) => { if (active) setComparisonCandles(bars); })
+      .catch(() => { if (active) setComparisonCandles([]); });
+    return () => { active = false; };
+  }, [alpacaEnabled, compareTicker, timeframe]);
+
   const candles = useMemo(() => {
     if (alpacaEnabled && alpacaBars.length > 0) return alpacaBars;
     const hist = liveStock?.history ?? (details?.price ? [details.price] : []);
@@ -139,8 +160,17 @@ const StockDashboard: React.FC = () => {
 
   const handleSubmitOrder = () => {
     const name = details?.companyName ?? liveStock?.companyName ?? ticker;
-    const result =
-      side === "BUY" ? buyStock(ticker, name, qty, currentPrice) : sellStock(ticker, qty, currentPrice);
+    if (orderMode !== "MARKET") {
+      const triggerPrice = Number(triggerPriceText);
+      const orderType = orderMode === "LIMIT" ? (side === "BUY" ? "LIMIT_BUY" : "LIMIT_SELL") : orderMode === "STOP" ? "STOP_LOSS" : "TAKE_PROFIT";
+      const result = placeOrder({ ticker, companyName: name, side, orderType, shares: qty, triggerPrice });
+      setFeedback({ severity: result.ok ? "success" : "error", text: result.message });
+      return;
+    }
+
+    const result = side === "BUY"
+      ? buyStock(ticker, name, qty, currentPrice)
+      : sellStock(ticker, qty, currentPrice);
     setFeedback({ severity: result.ok ? "success" : "error", text: result.message });
   };
 
@@ -216,6 +246,14 @@ const StockDashboard: React.FC = () => {
               </Box>
             </Box>
 
+            <TextField
+              size="small"
+              label="Compare Stock (e.g. NVDA)"
+              value={compareTicker}
+              onChange={(event) => setCompareTicker(event.target.value)}
+              sx={{ mb: 1.5, maxWidth: 220 }}
+            />
+
             <CandlestickChart
               candles={candles}
               liveCandle={usingRealData ? liveBar : null}
@@ -224,6 +262,8 @@ const StockDashboard: React.FC = () => {
               showTimeframes={alpacaEnabled}
               height={370}
               priceDecimals={2}
+              comparisonCandles={comparisonCandles}
+              comparisonLabel={compareTicker.trim().toUpperCase() || undefined}
             />
 
             {details && (
@@ -294,6 +334,31 @@ const StockDashboard: React.FC = () => {
 
             <Divider sx={{ my: 1.5 }} />
 
+            <Stack direction="row" spacing={0.8} flexWrap="wrap" useFlexGap sx={{ mb: 1.5 }}>
+              {(["MARKET", "LIMIT", "STOP", "PROFIT"] as const).map((mode) => (
+                <Chip
+                  key={mode}
+                  size="small"
+                  label={mode === "PROFIT" ? "TAKE PROFIT" : mode}
+                  onClick={() => setOrderMode(mode)}
+                  sx={{ cursor: "pointer", fontWeight: 700, fontSize: 10, backgroundColor: orderMode === mode ? "rgba(79,140,255,0.18)" : "transparent", color: orderMode === mode ? "#4f8cff" : "text.secondary", border: "1px solid #253044" }}
+                />
+              ))}
+            </Stack>
+
+            {orderMode !== "MARKET" && (
+              <TextField
+                fullWidth
+                size="small"
+                type="number"
+                label="Trigger Price"
+                value={triggerPriceText}
+                onChange={(event) => setTriggerPriceText(event.target.value)}
+                inputProps={{ min: 0.01, step: 0.01 }}
+                sx={{ mb: 1.5 }}
+              />
+            )}
+
             <Stack spacing={1} sx={{ mb: 2 }}>
               <Box sx={{ display: "flex", justifyContent: "space-between" }}>
                 <Typography variant="body2" color="text.secondary">Market Price</Typography>
@@ -333,6 +398,47 @@ const StockDashboard: React.FC = () => {
             >
               {side} {ticker}
             </Button>
+
+            <Stack direction="row" spacing={1} sx={{ mb: 1.2 }}>
+              <Button
+                fullWidth
+                size="small"
+                variant="outlined"
+                onClick={() => {
+                  const result = shortStock(ticker, details?.companyName ?? liveStock?.companyName ?? ticker, qty, currentPrice);
+                  setFeedback({ severity: result.ok ? "success" : "error", text: result.message });
+                }}
+                sx={{ borderColor: "#ff5b6e", color: "#ff5b6e", fontWeight: 700 }}
+              >
+                Short
+              </Button>
+              <Button
+                fullWidth
+                size="small"
+                variant="outlined"
+                onClick={() => {
+                  const result = coverShort(ticker, qty, currentPrice);
+                  setFeedback({ severity: result.ok ? "success" : "error", text: result.message });
+                }}
+                sx={{ borderColor: "#00c896", color: "#00c896", fontWeight: 700 }}
+              >
+                Cover
+              </Button>
+            </Stack>
+
+            {portfolio.orders.filter((order) => order.ticker === ticker).length > 0 && (
+              <Stack spacing={0.8} sx={{ mt: 1.5 }}>
+                <Typography variant="caption" color="text.secondary" fontWeight={700}>Pending Orders</Typography>
+                {portfolio.orders.filter((order) => order.ticker === ticker).map((order) => (
+                  <Box key={order.id} sx={{ display: "flex", alignItems: "center", justifyContent: "space-between", p: 1, borderRadius: 1.5, border: "1px solid #253044" }}>
+                    <Typography variant="caption">
+                      {order.orderType.replace("_", " ")} • {order.shares} @ ${order.triggerPrice.toFixed(2)}
+                    </Typography>
+                    <Button size="small" color="error" onClick={() => cancelOrder(order.id)}>Cancel</Button>
+                  </Box>
+                ))}
+              </Stack>
+            )}
 
             {feedback && (
               <Alert severity={feedback.severity} sx={{ mt: 1.8 }}>

@@ -169,6 +169,63 @@ export function calculateMACD(
   return result;
 }
 
+export function calculateVWAP(candles: Candle[]): IndicatorPoint[] {
+  let cumulativePV = 0;
+  let cumulativeVolume = 0;
+  const result: IndicatorPoint[] = [];
+  for (const candle of candles) {
+    const volume = candle.volume ?? 1;
+    const typicalPrice = (candle.high + candle.low + candle.close) / 3;
+    cumulativePV += typicalPrice * volume;
+    cumulativeVolume += volume;
+    if (cumulativeVolume > 0) result.push({ time: candle.time, value: cumulativePV / cumulativeVolume });
+  }
+  return result;
+}
+
+export interface SuperTrendPoint {
+  time: number;
+  value: number;
+  trend: 1 | -1;
+}
+
+export function calculateSuperTrend(candles: Candle[], period = 10, multiplier = 3): SuperTrendPoint[] {
+  if (candles.length === 0) return [];
+  const tr: number[] = [];
+  const atr: number[] = [];
+  const upper: number[] = [];
+  const lower: number[] = [];
+  const finalUpper: number[] = [];
+  const finalLower: number[] = [];
+  const superTrend: number[] = [];
+  const trends: Array<1 | -1> = [];
+
+  for (let i = 0; i < candles.length; i++) {
+    const prevClose = i > 0 ? candles[i - 1].close : candles[i].close;
+    tr.push(Math.max(candles[i].high - candles[i].low, Math.abs(candles[i].high - prevClose), Math.abs(candles[i].low - prevClose)));
+    if (i === 0) atr.push(tr[i]);
+    else atr.push((atr[i - 1] * (period - 1) + tr[i]) / period);
+
+    const midpoint = (candles[i].high + candles[i].low) / 2;
+    upper.push(midpoint + multiplier * atr[i]);
+    lower.push(midpoint - multiplier * atr[i]);
+    if (i === 0) {
+      finalUpper.push(upper[i]);
+      finalLower.push(lower[i]);
+      superTrend.push(finalLower[i]);
+      trends.push(1);
+    } else {
+      finalUpper.push(upper[i] < finalUpper[i - 1] || candles[i - 1].close > finalUpper[i - 1] ? upper[i] : finalUpper[i - 1]);
+      finalLower.push(lower[i] > finalLower[i - 1] || candles[i - 1].close < finalLower[i - 1] ? lower[i] : finalLower[i - 1]);
+      if (superTrend[i - 1] === finalUpper[i - 1]) trends.push(candles[i].close > finalUpper[i] ? 1 : -1);
+      else trends.push(candles[i].close < finalLower[i] ? -1 : 1);
+      superTrend.push(trends[i] === 1 ? finalLower[i] : finalUpper[i]);
+    }
+  }
+
+  return candles.map((candle, i) => ({ time: candle.time, value: superTrend[i], trend: trends[i] }));
+}
+
 export type Timeframe = "1m" | "5m" | "15m" | "1h" | "1D";
 
 export const TIMEFRAMES: Timeframe[] = ["1m", "5m", "15m", "1h", "1D"];

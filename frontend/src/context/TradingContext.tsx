@@ -8,7 +8,28 @@ import { mapDTO, type MarketState } from "../types/MarketDTOs";
 import type { LiveStock } from "../types/StockDTOs";
 import type { IndexFundDTO } from "../types/FundDTOs";
 
+export type TradingOrderType = "LIMIT_BUY" | "LIMIT_SELL" | "STOP_LOSS" | "TAKE_PROFIT";
+
+export interface TradingOrder {
+  id: string;
+  ticker: string;
+  companyName: string;
+  side: "BUY" | "SELL";
+  orderType: TradingOrderType;
+  shares: number;
+  triggerPrice: number;
+  createdAt: string;
+  marketDate: string;
+}
+
 export interface Holding {
+  ticker: string;
+  companyName: string;
+  shares: number;
+  avgCost: number;
+}
+
+export interface ShortPosition {
   ticker: string;
   companyName: string;
   shares: number;
@@ -29,7 +50,10 @@ export interface TradeRecord {
 interface PortfolioState {
   cash: number;
   holdings: Record<string, Holding>;
+  shortPositions: Record<string, ShortPosition>;
   trades: TradeRecord[];
+  orders: TradingOrder[];
+  watchlist: string[];
 }
 
 const STARTING_CASH = 100_000;
@@ -39,14 +63,18 @@ const MAX_HISTORY_POINTS = 60;
 function loadPortfolio(): PortfolioState {
   try {
     const raw = localStorage.getItem(PORTFOLIO_STORAGE_KEY);
-    if (!raw) return { cash: STARTING_CASH, holdings: {}, trades: [] };
-    const parsed = JSON.parse(raw) as PortfolioState;
-    if (typeof parsed.cash !== "number" || !parsed.holdings || !Array.isArray(parsed.trades)) {
-      return { cash: STARTING_CASH, holdings: {}, trades: [] };
-    }
-    return parsed;
+    if (!raw) return { cash: STARTING_CASH, holdings: {}, shortPositions: {}, trades: [], orders: [], watchlist: [] };
+    const parsed = JSON.parse(raw) as Partial<PortfolioState>;
+    return {
+      cash: typeof parsed.cash === "number" ? parsed.cash : STARTING_CASH,
+      holdings: parsed.holdings && typeof parsed.holdings === "object" ? parsed.holdings : {},
+      shortPositions: parsed.shortPositions && typeof parsed.shortPositions === "object" ? parsed.shortPositions : {},
+      trades: Array.isArray(parsed.trades) ? parsed.trades : [],
+      orders: Array.isArray(parsed.orders) ? parsed.orders : [],
+      watchlist: Array.isArray(parsed.watchlist) ? parsed.watchlist : [],
+    };
   } catch {
-    return { cash: STARTING_CASH, holdings: {}, trades: [] };
+    return { cash: STARTING_CASH, holdings: {}, shortPositions: {}, trades: [], orders: [], watchlist: [] };
   }
 }
 
@@ -74,9 +102,13 @@ interface TradingContextValue {
   changeInterval: (nextMs: number) => Promise<void>;
   buyStock: (ticker: string, companyName: string, shares: number, price: number) => TradeResult;
   sellStock: (ticker: string, shares: number, price: number) => TradeResult;
+  shortStock: (ticker: string, companyName: string, shares: number, price: number) => TradeResult;
+  coverShort: (ticker: string, shares: number, price: number) => TradeResult;
+  placeOrder: (order: Omit<TradingOrder, "id" | "createdAt" | "marketDate">) => TradeResult;
+  cancelOrder: (orderId: string) => TradeResult;
+  toggleWatchlist: (ticker: string) => void;
   undoTrade: (tradeId: string) => TradeResult;
   resetPortfolio: () => void;
-  refreshNow: () => Promise<void>;
 }
 
 const TradingContext = createContext<TradingContextValue | undefined>(undefined);
@@ -252,6 +284,7 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         };
 
         return {
+          ...prev,
           cash: prev.cash - total,
           holdings: {
             ...prev.holdings,
@@ -300,6 +333,7 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
         };
 
         return {
+          ...prev,
           cash: prev.cash + total,
           holdings: nextHoldings,
           trades: [record, ...prev.trades].slice(0, 100),
@@ -311,71 +345,162 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
     [portfolio.holdings, marketState?.date]
   );
 
-  const undoTrade = useCallback(
-    (tradeId: string): TradeResult => {
-      const target = portfolio.trades.find((t) => t.id === tradeId);
-      if (!target) {
-        return { ok: false, message: "Trade not found." };
-      }
-
-      if (target.side === "BUY") {
-        const owned = portfolio.holdings[target.ticker]?.shares ?? 0;
-        if (owned + 1e-9 < target.shares) {
-          return { ok: false, message: `Cannot undo BUY: only ${owned} ${target.ticker} left in holdings.` };
-        }
-        setPortfolio((prev) => {
-          const cur = prev.holdings[target.ticker];
-          if (!cur || cur.shares + 1e-9 < target.shares) return prev;
-          const remaining = Number((cur.shares - target.shares).toFixed(6));
-          const nextHoldings = { ...prev.holdings };
-          if (remaining <= 0) {
-            delete nextHoldings[target.ticker];
-          } else {
-            const totalCostLeft = Math.max(0, cur.shares * cur.avgCost - target.total);
-            nextHoldings[target.ticker] = {
-              ...cur,
-              shares: remaining,
-              avgCost: remaining > 0 ? totalCostLeft / remaining : cur.avgCost,
-            };
-          }
-          return {
-            cash: prev.cash + target.total,
-            holdings: nextHoldings,
-            trades: prev.trades.filter((t) => t.id !== tradeId),
-          };
-        });
-        return { ok: true, message: `Cancelled BUY ${target.shares} ${target.ticker} — refunded $${target.total.toFixed(2)}` };
-      }
-
-      if (portfolio.cash < target.total) {
-        return { ok: false, message: "Insufficient cash to reverse this SELL trade." };
-      }
+  const shortStock = useCallback(
+    (ticker: string, companyName: string, shares: number, price: number): TradeResult => {
+      if (!Number.isFinite(shares) || shares <= 0) return { ok: false, message: "Enter a valid quantity." };
+      const marginRequired = shares * price;
+      if (marginRequired > portfolio.cash) return { ok: false, message: "Insufficient virtual cash for margin requirement." };
       setPortfolio((prev) => {
-        if (prev.cash < target.total) return prev;
-        const cur = prev.holdings[target.ticker];
-        const newShares = Number(((cur?.shares ?? 0) + target.shares).toFixed(6));
-        const newAvg = cur ? (cur.shares * cur.avgCost + target.total) / newShares : target.price;
+        const current = prev.shortPositions[ticker];
+        const newShares = Number(((current?.shares ?? 0) + shares).toFixed(6));
+        const totalReceived = shares * price;
+        const newAvgCost = current
+          ? (current.shares * current.avgCost + totalReceived) / newShares
+          : price;
+        const record: TradeRecord = {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          timestamp: new Date().toISOString(),
+          marketDate: marketState?.date ? marketState.date.toISOString() : new Date().toISOString(),
+          side: "SELL",
+          ticker,
+          shares,
+          price,
+          total: totalReceived,
+        };
         return {
-          cash: prev.cash - target.total,
-          holdings: {
-            ...prev.holdings,
-            [target.ticker]: {
-              ticker: target.ticker,
-              companyName: cur?.companyName ?? target.ticker,
-              shares: newShares,
-              avgCost: newAvg,
-            },
+          ...prev,
+          cash: prev.cash + totalReceived,
+          shortPositions: {
+            ...prev.shortPositions,
+            [ticker]: { ticker, companyName, shares: newShares, avgCost: newAvgCost },
           },
-          trades: prev.trades.filter((t) => t.id !== tradeId),
+          trades: [record, ...prev.trades].slice(0, 100),
         };
       });
-      return { ok: true, message: `Cancelled SELL ${target.shares} ${target.ticker} — restored position.` };
+      return { ok: true, message: `Shorted ${shares} ${ticker} @ $${price.toFixed(2)}` };
     },
-    [portfolio.trades, portfolio.holdings, portfolio.cash]
+    [portfolio.cash, marketState?.date]
+  );
+
+  const coverShort = useCallback(
+    (ticker: string, shares: number, price: number): TradeResult => {
+      if (!Number.isFinite(shares) || shares <= 0) return { ok: false, message: "Enter a valid quantity." };
+      const current = portfolio.shortPositions[ticker];
+      if (!current || shares > current.shares) return { ok: false, message: `You have no sufficient ${ticker} short position.` };
+      const buybackCost = shares * price;
+      if (buybackCost > portfolio.cash) return { ok: false, message: "Insufficient virtual cash to cover short position." };
+      setPortfolio((prev) => {
+        const position = prev.shortPositions[ticker];
+        if (!position || shares > position.shares) return prev;
+        const remaining = Number((position.shares - shares).toFixed(6));
+        const next = { ...prev.shortPositions };
+        if (remaining <= 0) delete next[ticker];
+        else next[ticker] = { ...position, shares: remaining };
+        const record: TradeRecord = {
+          id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+          timestamp: new Date().toISOString(),
+          marketDate: marketState?.date ? marketState.date.toISOString() : new Date().toISOString(),
+          side: "BUY",
+          ticker,
+          shares,
+          price,
+          total: buybackCost,
+        };
+        return { ...prev, cash: prev.cash - buybackCost, shortPositions: next, trades: [record, ...prev.trades].slice(0, 100) };
+      });
+      return { ok: true, message: `Covered ${shares} ${ticker} @ $${price.toFixed(2)}` };
+    },
+    [portfolio.cash, portfolio.shortPositions, marketState?.date]
+  );
+
+  const placeOrder = useCallback(
+    (order: Omit<TradingOrder, "id" | "createdAt" | "marketDate">): TradeResult => {
+      if (!Number.isFinite(order.shares) || order.shares <= 0 || !Number.isFinite(order.triggerPrice) || order.triggerPrice <= 0) {
+        return { ok: false, message: "Enter a valid quantity and trigger price." };
+      }
+      const estimatedCost = order.shares * order.triggerPrice;
+      if (order.side === "BUY" && estimatedCost > portfolio.cash) {
+        return { ok: false, message: "Insufficient virtual cash for this pending order." };
+      }
+      if (order.side === "SELL") {
+        const available = portfolio.holdings[order.ticker]?.shares ?? portfolio.shortPositions[order.ticker]?.shares ?? 0;
+        if (order.shares > available) return { ok: false, message: `Pending sell exceeds available ${order.ticker} quantity.` };
+      }
+      const tradingOrder: TradingOrder = {
+        ...order,
+        id: `${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+        createdAt: new Date().toISOString(),
+        marketDate: marketState?.date ? marketState.date.toISOString() : new Date().toISOString(),
+      };
+      setPortfolio((prev) => ({ ...prev, orders: [tradingOrder, ...prev.orders].slice(0, 50) }));
+      return { ok: true, message: `${order.orderType.replace("_", " ")} order placed for ${order.shares} ${order.ticker} @ $${order.triggerPrice.toFixed(2)}` };
+    },
+    [portfolio.cash, portfolio.holdings, portfolio.shortPositions, marketState?.date]
+  );
+
+  const cancelOrder = useCallback((orderId: string): TradeResult => {
+    const exists = portfolio.orders.some((order) => order.id === orderId);
+    if (!exists) return { ok: false, message: "Pending order not found." };
+    setPortfolio((prev) => ({ ...prev, orders: prev.orders.filter((order) => order.id !== orderId) }));
+    return { ok: true, message: "Pending order cancelled." };
+  }, [portfolio.orders]);
+
+  const toggleWatchlist = useCallback((ticker: string) => {
+    setPortfolio((prev) => {
+      const exists = prev.watchlist.includes(ticker);
+      return {
+        ...prev,
+        watchlist: exists ? prev.watchlist.filter((item) => item !== ticker) : [...prev.watchlist, ticker],
+      };
+    });
+  }, []);
+
+  const undoTrade = useCallback(
+    (tradeId: string): TradeResult => {
+      const target = portfolio.trades.find((trade) => trade.id === tradeId);
+      if (!target) return { ok: false, message: "Trade not found." };
+
+      if (target.side === "BUY") {
+        setPortfolio((prev) => {
+          const holding = prev.holdings[target.ticker];
+          if (holding && holding.shares >= target.shares) {
+            const remaining = Number((holding.shares - target.shares).toFixed(6));
+            const nextHoldings = { ...prev.holdings };
+            if (remaining <= 0) delete nextHoldings[target.ticker];
+            else nextHoldings[target.ticker] = { ...holding, shares: remaining };
+            return { ...prev, cash: prev.cash + target.total, holdings: nextHoldings, trades: prev.trades.filter((trade) => trade.id !== tradeId) };
+          }
+          const short = prev.shortPositions[target.ticker];
+          if (short && short.shares >= target.shares) {
+            const remaining = Number((short.shares - target.shares).toFixed(6));
+            const nextShort = { ...prev.shortPositions };
+            if (remaining <= 0) delete nextShort[target.ticker];
+            else nextShort[target.ticker] = { ...short, shares: remaining };
+            return { ...prev, cash: prev.cash + target.total, shortPositions: nextShort, trades: prev.trades.filter((trade) => trade.id !== tradeId) };
+          }
+          return prev;
+        });
+        return { ok: true, message: `Cancelled BUY ${target.shares} ${target.ticker}.` };
+      }
+
+      setPortfolio((prev) => {
+        if (prev.cash < target.total) return prev;
+        const holding = prev.holdings[target.ticker];
+        const shares = Number(((holding?.shares ?? 0) + target.shares).toFixed(6));
+        return {
+          ...prev,
+          cash: prev.cash - target.total,
+          holdings: { ...prev.holdings, [target.ticker]: { ticker: target.ticker, companyName: holding?.companyName ?? target.ticker, shares, avgCost: target.price } },
+          trades: prev.trades.filter((trade) => trade.id !== tradeId),
+        };
+      });
+      return { ok: true, message: `Cancelled SELL ${target.shares} ${target.ticker}.` };
+    },
+    [portfolio.trades]
   );
 
   const resetPortfolio = useCallback(() => {
-    setPortfolio({ cash: STARTING_CASH, holdings: {}, trades: [] });
+    setPortfolio({ cash: STARTING_CASH, holdings: {}, shortPositions: {}, trades: [], orders: [], watchlist: [] });
   }, []);
 
   const stocksByTicker = useMemo(() => {
@@ -397,11 +522,16 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
   }, [stocks, cryptoPrices]);
 
   const holdingsValue = useMemo(() => {
-    return Object.values(portfolio.holdings).reduce((sum, h) => {
+    const longValue = Object.values(portfolio.holdings).reduce((sum, h) => {
       const livePrice = cryptoPrices[h.ticker] ?? stocksByTicker[h.ticker]?.price ?? h.avgCost;
       return sum + h.shares * livePrice;
     }, 0);
-  }, [portfolio.holdings, stocksByTicker, cryptoPrices]);
+    const shortLiability = Object.values(portfolio.shortPositions).reduce((sum, position) => {
+      const livePrice = cryptoPrices[position.ticker] ?? stocksByTicker[position.ticker]?.price ?? position.avgCost;
+      return sum + position.shares * livePrice;
+    }, 0);
+    return longValue - shortLiability;
+  }, [portfolio.holdings, portfolio.shortPositions, stocksByTicker, cryptoPrices]);
 
   const netWorth = portfolio.cash + holdingsValue;
   const totalPnL = netWorth - STARTING_CASH;
@@ -427,6 +557,11 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       changeInterval,
       buyStock,
       sellStock,
+      shortStock,
+      coverShort,
+      placeOrder,
+      cancelOrder,
+      toggleWatchlist,
       undoTrade,
       resetPortfolio,
       refreshNow: pollAll,
@@ -450,11 +585,39 @@ export const TradingProvider: React.FC<{ children: React.ReactNode }> = ({ child
       changeInterval,
       buyStock,
       sellStock,
+      shortStock,
+      coverShort,
+      placeOrder,
+      cancelOrder,
+      toggleWatchlist,
       undoTrade,
       resetPortfolio,
       pollAll,
     ]
   );
+
+  useEffect(() => {
+    if (portfolio.orders.length === 0) return;
+
+    const executed = portfolio.orders.filter((order) => {
+      const livePrice = stocksByTicker[order.ticker]?.price ?? cryptoPrices[order.ticker];
+      if (livePrice == null) return false;
+      if (order.orderType === "LIMIT_BUY") return livePrice <= order.triggerPrice;
+      if (order.orderType === "LIMIT_SELL") return livePrice >= order.triggerPrice;
+      if (order.orderType === "STOP_LOSS") return livePrice <= order.triggerPrice;
+      if (order.orderType === "TAKE_PROFIT") return livePrice >= order.triggerPrice;
+      return false;
+    });
+
+    if (executed.length === 0) return;
+
+    for (const order of executed) {
+      const livePrice = stocksByTicker[order.ticker]?.price ?? cryptoPrices[order.ticker] ?? order.triggerPrice;
+      if (order.side === "BUY") buyStock(order.ticker, order.companyName, order.shares, livePrice);
+      else sellStock(order.ticker, order.shares, livePrice);
+      setPortfolio((prev) => ({ ...prev, orders: prev.orders.filter((item) => item.id !== order.id) }));
+    }
+  }, [stocksByTicker, cryptoPrices, portfolio.orders, buyStock, sellStock]);
 
   return <TradingContext.Provider value={value}>{children}</TradingContext.Provider>;
 };

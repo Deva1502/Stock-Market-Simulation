@@ -1,5 +1,6 @@
 import React, { useEffect, useMemo, useRef, useState } from "react";
 import {
+  AreaSeries,
   CandlestickSeries,
   ColorType,
   createChart,
@@ -9,11 +10,15 @@ import {
   LineSeries,
   type UTCTimestamp,
 } from "lightweight-charts";
-import { Box, Button, ButtonGroup, Chip, Stack, Typography } from "@mui/material";
+import { Box, Button, ButtonGroup, Chip, Stack, TextField, Typography } from "@mui/material";
 import {
+  calculateBollingerBands,
   calculateEMA,
+  calculateMACD,
   calculateRSI,
   calculateSMA,
+  calculateSuperTrend,
+  calculateVWAP,
   type Candle,
   type Timeframe,
   TIMEFRAMES,
@@ -27,6 +32,8 @@ interface CandlestickChartProps {
   showTimeframes?: boolean;
   height?: number;
   priceDecimals?: number;
+  comparisonCandles?: Candle[];
+  comparisonLabel?: string;
 }
 
 const CandlestickChart: React.FC<CandlestickChartProps> = ({
@@ -37,6 +44,8 @@ const CandlestickChart: React.FC<CandlestickChartProps> = ({
   showTimeframes = true,
   height = 400,
   priceDecimals = 2,
+  comparisonCandles = [],
+  comparisonLabel,
 }) => {
   const mainContainerRef = useRef<HTMLDivElement | null>(null);
   const rsiContainerRef = useRef<HTMLDivElement | null>(null);
@@ -50,6 +59,22 @@ const CandlestickChart: React.FC<CandlestickChartProps> = ({
   const ema20SeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
   const ema50SeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
   const rsiSeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
+  const lineSeriesRef = useRef<ISeriesApi<"Line"> | null>(null);
+  const areaSeriesRef = useRef<ISeriesApi<"Area"> | null>(null);
+  const bollingerUpperRef = useRef<ISeriesApi<"Line"> | null>(null);
+  const bollingerMiddleRef = useRef<ISeriesApi<"Line"> | null>(null);
+  const bollingerLowerRef = useRef<ISeriesApi<"Line"> | null>(null);
+  const vwapRef = useRef<ISeriesApi<"Line"> | null>(null);
+  const superTrendRef = useRef<ISeriesApi<"Line"> | null>(null);
+  const comparisonRef = useRef<ISeriesApi<"Line"> | null>(null);
+
+  type ChartType = "Candles" | "Hollow" | "Line" | "Area" | "Heikin-Ashi";
+  const [chartType, setChartType] = useState<ChartType>("Candles");
+  const [showBollinger, setShowBollinger] = useState(false);
+  const [showVWAP, setShowVWAP] = useState(false);
+  const [showSuperTrend, setShowSuperTrend] = useState(false);
+  const [showMACD, setShowMACD] = useState(false);
+  const [drawingPrice, setDrawingPrice] = useState("");
 
   const [showSMA, setShowSMA] = useState(true);
   const [showEMA20, setShowEMA20] = useState(true);
@@ -58,6 +83,8 @@ const CandlestickChart: React.FC<CandlestickChartProps> = ({
   const [showRSI, setShowRSI] = useState(true);
 
   const [hovered, setHovered] = useState<Candle | null>(null);
+  const [trendStartText, setTrendStartText] = useState("");
+  const [trendEndText, setTrendEndText] = useState("");
 
   const latestCandle = useMemo(
     () => hovered ?? liveCandle ?? (candles.length ? candles[candles.length - 1] : null),
@@ -138,6 +165,15 @@ const CandlestickChart: React.FC<CandlestickChartProps> = ({
       lastValueVisible: false,
     });
 
+    const lineSeries = chart.addSeries(LineSeries, { color: "#4f8cff", lineWidth: 2, visible: false, priceLineVisible: false });
+    const areaSeries = chart.addSeries(AreaSeries, { lineColor: "#4f8cff", topColor: "rgba(79,140,255,0.35)", bottomColor: "rgba(79,140,255,0.02)", visible: false, priceLineVisible: false });
+    const bollingerUpper = chart.addSeries(LineSeries, { color: "rgba(192,132,252,0.9)", lineWidth: 1, visible: false, priceLineVisible: false });
+    const bollingerMiddle = chart.addSeries(LineSeries, { color: "rgba(245,176,65,0.7)", lineWidth: 1, visible: false, priceLineVisible: false });
+    const bollingerLower = chart.addSeries(LineSeries, { color: "rgba(192,132,252,0.9)", lineWidth: 1, visible: false, priceLineVisible: false });
+    const vwap = chart.addSeries(LineSeries, { color: "#ffb86b", lineWidth: 2, visible: false, priceLineVisible: false });
+    const superTrend = chart.addSeries(LineSeries, { color: "#00c896", lineWidth: 2, visible: false, priceLineVisible: false });
+    const comparison = chart.addSeries(LineSeries, { color: "#c084fc", lineWidth: 2, visible: false, priceLineVisible: false });
+
     chart.subscribeCrosshairMove((param) => {
       if (!param.time) {
         setHovered(null);
@@ -163,6 +199,14 @@ const CandlestickChart: React.FC<CandlestickChartProps> = ({
     smaSeriesRef.current = smaSeries;
     ema20SeriesRef.current = ema20Series;
     ema50SeriesRef.current = ema50Series;
+    lineSeriesRef.current = lineSeries;
+    areaSeriesRef.current = areaSeries;
+    bollingerUpperRef.current = bollingerUpper;
+    bollingerMiddleRef.current = bollingerMiddle;
+    bollingerLowerRef.current = bollingerLower;
+    vwapRef.current = vwap;
+    superTrendRef.current = superTrend;
+    comparisonRef.current = comparison;
 
     const ro = new ResizeObserver((entries) => {
       for (const entry of entries) {
@@ -180,12 +224,20 @@ const CandlestickChart: React.FC<CandlestickChartProps> = ({
       smaSeriesRef.current = null;
       ema20SeriesRef.current = null;
       ema50SeriesRef.current = null;
+      lineSeriesRef.current = null;
+      areaSeriesRef.current = null;
+      bollingerUpperRef.current = null;
+      bollingerMiddleRef.current = null;
+      bollingerLowerRef.current = null;
+      vwapRef.current = null;
+      superTrendRef.current = null;
+      comparisonRef.current = null;
     };
   }, [height, priceDecimals]);
 
   // Create/destroy RSI sub-chart when toggled
   useEffect(() => {
-    if (!showRSI || !rsiContainerRef.current) return;
+    if ((!showRSI && !showMACD) || !rsiContainerRef.current) return;
     const container = rsiContainerRef.current;
 
     const rsiChart = createChart(container, {
@@ -231,7 +283,7 @@ const CandlestickChart: React.FC<CandlestickChartProps> = ({
       rsiChartRef.current = null;
       rsiSeriesRef.current = null;
     };
-  }, [showRSI, candles]);
+  }, [showRSI, candles, showMACD]);
 
   // Populate historical candles & indicators
   useEffect(() => {
@@ -249,50 +301,55 @@ const CandlestickChart: React.FC<CandlestickChartProps> = ({
     for (const c of candles) dedupedMap.set(c.time, c);
     const sorted = Array.from(dedupedMap.values()).sort((a, b) => a.time - b.time);
 
-    candleSeriesRef.current.setData(
-      sorted.map((c) => ({
-        time: c.time as UTCTimestamp,
-        open: c.open,
-        high: c.high,
-        low: c.low,
-        close: c.close,
-      }))
-    );
+    const chartCandles =
+      chartType === "Heikin-Ashi"
+        ? sorted.map((c, i) => {
+            const previous = i > 0 ? sorted[i - 1] : c;
+            const haClose = (c.open + c.high + c.low + c.close) / 4;
+            const haOpen = i === 0 ? (c.open + c.close) / 2 : (previous.open + previous.close) / 2;
+            return { ...c, open: haOpen, close: haClose, high: Math.max(c.high, haOpen, haClose), low: Math.min(c.low, haOpen, haClose) };
+          })
+        : sorted;
 
-    if (showVolume) {
-      volumeSeriesRef.current.setData(
-        sorted.map((c) => ({
-          time: c.time as UTCTimestamp,
-          value: c.volume ?? 0,
-          color: c.close >= c.open ? "rgba(0, 200, 150, 0.35)" : "rgba(255, 91, 110, 0.35)",
-        }))
-      );
+    candleSeriesRef.current.applyOptions({ visible: chartType !== "Line" && chartType !== "Area" });
+    lineSeriesRef.current?.applyOptions({ visible: chartType === "Line" });
+    areaSeriesRef.current?.applyOptions({ visible: chartType === "Area" });
+
+    if (chartType === "Hollow") {
+      candleSeriesRef.current.applyOptions({ borderVisible: true, borderUpColor: "#00c896", borderDownColor: "#ff5b6e", upColor: "rgba(0,200,150,0.05)", downColor: "rgba(255,91,110,0.35)" });
     } else {
-      volumeSeriesRef.current.setData([]);
+      candleSeriesRef.current.applyOptions({ borderVisible: false, upColor: "#00c896", downColor: "#ff5b6e" });
     }
 
-    smaSeriesRef.current?.setData(
-      showSMA
-        ? calculateSMA(sorted, 20).map((p) => ({ time: p.time as UTCTimestamp, value: p.value }))
-        : []
-    );
-    ema20SeriesRef.current?.setData(
-      showEMA20
-        ? calculateEMA(sorted, 20).map((p) => ({ time: p.time as UTCTimestamp, value: p.value }))
-        : []
-    );
-    ema50SeriesRef.current?.setData(
-      showEMA50
-        ? calculateEMA(sorted, 50).map((p) => ({ time: p.time as UTCTimestamp, value: p.value }))
-        : []
-    );
+    candleSeriesRef.current.setData(chartCandles.map((c) => ({ time: c.time as UTCTimestamp, open: c.open, high: c.high, low: c.low, close: c.close })));
 
-    if (showRSI && rsiSeriesRef.current) {
-      rsiSeriesRef.current.setData(
-        calculateRSI(sorted, 14).map((p) => ({ time: p.time as UTCTimestamp, value: p.value }))
-      );
+    const closeLine = sorted.map((c) => ({ time: c.time as UTCTimestamp, value: c.close }));
+    lineSeriesRef.current?.setData(chartType === "Line" ? closeLine : []);
+    areaSeriesRef.current?.setData(chartType === "Area" ? closeLine : []);
+
+    const bollinger = calculateBollingerBands(sorted, 20, 2);
+    bollingerUpperRef.current?.applyOptions({ visible: showBollinger });
+    bollingerMiddleRef.current?.applyOptions({ visible: showBollinger });
+    bollingerLowerRef.current?.applyOptions({ visible: showBollinger });
+    bollingerUpperRef.current?.setData(showBollinger ? bollinger.map((p) => ({ time: p.time as UTCTimestamp, value: p.upper })) : []);
+    bollingerMiddleRef.current?.setData(showBollinger ? bollinger.map((p) => ({ time: p.time as UTCTimestamp, value: p.middle })) : []);
+    bollingerLowerRef.current?.setData(showBollinger ? bollinger.map((p) => ({ time: p.time as UTCTimestamp, value: p.lower })) : []);
+
+    vwapRef.current?.applyOptions({ visible: showVWAP });
+    vwapRef.current?.setData(showVWAP ? calculateVWAP(sorted).map((p) => ({ time: p.time as UTCTimestamp, value: p.value })) : []);
+
+    superTrendRef.current?.applyOptions({ visible: showSuperTrend });
+    superTrendRef.current?.setData(showSuperTrend ? calculateSuperTrend(sorted).map((p) => ({ time: p.time as UTCTimestamp, value: p.value })) : []);
+
+    if (comparisonCandles.length > 0) {
+      const base = comparisonCandles[0]?.close ?? 1;
+      comparisonRef.current?.applyOptions({ visible: true });
+      comparisonRef.current?.setData(comparisonCandles.map((c) => ({ time: c.time as UTCTimestamp, value: (c.close / base - 1) * 100 })));
+    } else {
+      comparisonRef.current?.applyOptions({ visible: false });
+      comparisonRef.current?.setData([]);
     }
-  }, [candles, showSMA, showEMA20, showEMA50, showVolume, showRSI]);
+  }, [candles, showSMA, showEMA20, showEMA50, showVolume, showRSI, chartType, showBollinger, showVWAP, showSuperTrend, comparisonCandles]);
 
   // Smooth live WebSocket candle update without resetting zoom
   useEffect(() => {
@@ -348,71 +405,19 @@ const CandlestickChart: React.FC<CandlestickChartProps> = ({
         )}
 
         <Stack direction="row" spacing={0.8} flexWrap="wrap" useFlexGap>
-          <Chip
-            size="small"
-            label="SMA 20"
-            onClick={() => setShowSMA((v) => !v)}
-            sx={{
-              fontSize: 11,
-              fontWeight: 600,
-              cursor: "pointer",
-              backgroundColor: showSMA ? "rgba(245,176,65,0.18)" : "transparent",
-              color: showSMA ? "#f5b041" : "text.secondary",
-              border: "1px solid #253044",
-            }}
-          />
-          <Chip
-            size="small"
-            label="EMA 20"
-            onClick={() => setShowEMA20((v) => !v)}
-            sx={{
-              fontSize: 11,
-              fontWeight: 600,
-              cursor: "pointer",
-              backgroundColor: showEMA20 ? "rgba(79,140,255,0.18)" : "transparent",
-              color: showEMA20 ? "#4f8cff" : "text.secondary",
-              border: "1px solid #253044",
-            }}
-          />
-          <Chip
-            size="small"
-            label="EMA 50"
-            onClick={() => setShowEMA50((v) => !v)}
-            sx={{
-              fontSize: 11,
-              fontWeight: 600,
-              cursor: "pointer",
-              backgroundColor: showEMA50 ? "rgba(192,132,252,0.18)" : "transparent",
-              color: showEMA50 ? "#c084fc" : "text.secondary",
-              border: "1px solid #253044",
-            }}
-          />
-          <Chip
-            size="small"
-            label="VOL"
-            onClick={() => setShowVolume((v) => !v)}
-            sx={{
-              fontSize: 11,
-              fontWeight: 600,
-              cursor: "pointer",
-              backgroundColor: showVolume ? "rgba(0,200,150,0.15)" : "transparent",
-              color: showVolume ? "#00c896" : "text.secondary",
-              border: "1px solid #253044",
-            }}
-          />
-          <Chip
-            size="small"
-            label="RSI 14"
-            onClick={() => setShowRSI((v) => !v)}
-            sx={{
-              fontSize: 11,
-              fontWeight: 600,
-              cursor: "pointer",
-              backgroundColor: showRSI ? "rgba(167,139,250,0.18)" : "transparent",
-              color: showRSI ? "#a78bfa" : "text.secondary",
-              border: "1px solid #253044",
-            }}
-          />
+          {(["Candles", "Hollow", "Line", "Area", "Heikin-Ashi"] as ChartType[]).map((type) => (
+            <Chip
+              key={type}
+              size="small"
+              label={type}
+              onClick={() => setChartType(type)}
+              sx={{ fontSize: 10, cursor: "pointer", fontWeight: 700, backgroundColor: chartType === type ? "rgba(79,140,255,0.18)" : "transparent", color: chartType === type ? "#4f8cff" : "text.secondary", border: "1px solid #253044" }}
+            />
+          ))}
+          <Chip size="small" label="BB" onClick={() => setShowBollinger((v) => !v)} sx={{ fontSize: 10, cursor: "pointer", backgroundColor: showBollinger ? "rgba(192,132,252,0.18)" : "transparent", color: showBollinger ? "#c084fc" : "text.secondary", border: "1px solid #253044" }} />
+          <Chip size="small" label="VWAP" onClick={() => setShowVWAP((v) => !v)} sx={{ fontSize: 10, cursor: "pointer", backgroundColor: showVWAP ? "rgba(255,184,107,0.18)" : "transparent", color: showVWAP ? "#ffb86b" : "text.secondary", border: "1px solid #253044" }} />
+          <Chip size="small" label="SuperTrend" onClick={() => setShowSuperTrend((v) => !v)} sx={{ fontSize: 10, cursor: "pointer", backgroundColor: showSuperTrend ? "rgba(0,200,150,0.18)" : "transparent", color: showSuperTrend ? "#00c896" : "text.secondary", border: "1px solid #253044" }} />
+          <Chip size="small" label="MACD" onClick={() => setShowMACD((v) => !v)} sx={{ fontSize: 10, cursor: "pointer", backgroundColor: showMACD ? "rgba(79,140,255,0.18)" : "transparent", color: showMACD ? "#4f8cff" : "text.secondary", border: "1px solid #253044" }} />
         </Stack>
       </Box>
 
@@ -446,10 +451,10 @@ const CandlestickChart: React.FC<CandlestickChartProps> = ({
         sx={{ width: "100%", borderRadius: 2, overflow: "hidden", border: "1px solid #1e2736" }}
       />
 
-      {showRSI && (
+      {(showRSI || showMACD) && (
         <Box>
           <Typography variant="caption" color="text.secondary" sx={{ pl: 0.5 }}>
-            RSI (14) — Overbought 70 / Oversold 30
+            {showMACD ? "MACD (12, 26, 9)" : "RSI (14) — Overbought 70 / Oversold 30"}
           </Typography>
           <Box
             ref={rsiContainerRef}
@@ -457,6 +462,32 @@ const CandlestickChart: React.FC<CandlestickChartProps> = ({
           />
         </Box>
       )}
+
+      <Stack direction="row" spacing={1} flexWrap="wrap" useFlexGap sx={{ alignItems: "center" }}>
+        <TextField size="small" type="number" label="Drawing Price" value={drawingPrice} onChange={(e) => setDrawingPrice(e.target.value)} sx={{ width: 150 }} />
+        <Button size="small" variant="outlined" onClick={() => {
+          const price = Number(drawingPrice);
+          if (mainChartRef.current && Number.isFinite(price) && price > 0) {
+            const series = candleSeriesRef.current;
+            series?.createPriceLine({ price, color: "#00c896", lineWidth: 2, lineStyle: 2, axisLabelVisible: true, title: "Support" });
+          }
+        }}>Support</Button>
+        <Button size="small" variant="outlined" onClick={() => {
+          const price = Number(drawingPrice);
+          if (mainChartRef.current && Number.isFinite(price) && price > 0) {
+            candleSeriesRef.current?.createPriceLine({ price, color: "#ff5b6e", lineWidth: 2, lineStyle: 2, axisLabelVisible: true, title: "Resistance" });
+          }
+        }}>Resistance</Button>
+        <TextField size="small" type="number" label="Trend Start" value={trendStartText} onChange={(e) => setTrendStartText(e.target.value)} sx={{ width: 120 }} />
+        <TextField size="small" type="number" label="Trend End" value={trendEndText} onChange={(e) => setTrendEndText(e.target.value)} sx={{ width: 120 }} />
+        <Button size="small" variant="outlined" onClick={() => {
+          for (const value of [trendStartText, trendEndText]) {
+            const price = Number(value);
+            if (Number.isFinite(price) && price > 0) candleSeriesRef.current?.createPriceLine({ price, color: "#4f8cff", lineWidth: 1, lineStyle: 0, axisLabelVisible: true, title: "Trend" });
+          }
+        }}>Trendline</Button>
+        {comparisonLabel && <Chip size="small" label={`Compare: ${comparisonLabel} (+%)`} sx={{ color: "#c084fc", border: "1px solid #4b3a66" }} />}
+      </Stack>
     </Box>
   );
 };

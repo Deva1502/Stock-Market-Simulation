@@ -240,3 +240,12 @@ To run locally, first ensure that Docker Desktop & Maven is downloaded to your s
 <br/>
 <!-- ------------------------------------------------------------------------------------------------------------------------------------------->
 
+## Advanced Trading & Charting
+
+- Limit, stop-loss, and take-profit orders are tracked locally and executed against live/simulated prices.
+- Paper-trading supports long positions, short positions, covering shorts, pending orders, and order cancellation.
+- Watchlisted stocks appear in the sidebar with live prices and navigate directly to their detail page.
+- Candlestick chart tools include line, area, hollow candle, and Heikin-Ashi views.
+- Technical overlays include SMA, EMA, RSI, MACD, Bollinger Bands, VWAP, and SuperTrend.
+- Charts support a normalized second-stock comparison, support/resistance price lines, and trendline price markers.
+
